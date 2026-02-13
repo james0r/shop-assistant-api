@@ -1,4 +1,3 @@
-import { NextResponse } from 'next/server'
 import OpenAI from 'openai'
 import { shopifyFetch } from '@/lib/shopify'
 import { CART_CREATE, CART_LINES_ADD, SEARCH_PRODUCTS } from '@/lib/shopifyQueries'
@@ -52,11 +51,39 @@ type ChatRequest = ChatAction | AddToCartAction
 type Card = {
   title: string
   handle: string
-  image?: string
+  image?: string | null
   price?: { amount: string; currencyCode: string }
-  variantId?: string
+  variantId?: number | null
   variantLabel?: string
   availableForSale?: boolean
+}
+
+type ShopifyMoney = { amount: string; currencyCode: string }
+type ShopifyUserError = { message: string }
+
+type ShopifyVariant = {
+  id: string
+  availableForSale: boolean
+  selectedOptions: { name: string; value: string }[]
+  price: ShopifyMoney
+}
+
+type ShopifyProduct = {
+  title: string
+  handle: string
+  featuredImage?: { url: string | null } | null
+  priceRange: { minVariantPrice: ShopifyMoney }
+  options: { name: string; values: string[] }[]
+  variants: { nodes: ShopifyVariant[] }
+}
+
+type SearchProduct = {
+  title: string
+  handle: string
+  image?: string | null
+  price: ShopifyMoney
+  options: ShopifyProduct['options']
+  variants: ShopifyVariant[]
 }
 
 function gidToNumericId(gid?: string): number | null {
@@ -76,14 +103,18 @@ const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY })
 
 /** ---------- Shopify helpers ---------- */
 async function createCart(): Promise<{ id: string; checkoutUrl: string }> {
-  const data = await shopifyFetch<any>(CART_CREATE)
+  const data = await shopifyFetch<{ cartCreate: { cart: { id: string; checkoutUrl: string }; userErrors: ShopifyUserError[] } }>(
+    CART_CREATE
+  )
   const err = data.cartCreate.userErrors?.[0]
   if (err) throw new Error(err.message)
   return data.cartCreate.cart
 }
 
 async function addToCart(input: { cartId: string; variantId: string; quantity: number }) {
-  const data = await shopifyFetch<any>(CART_LINES_ADD, {
+  const data = await shopifyFetch<{
+    cartLinesAdd: { cart: { id: string; checkoutUrl: string }; userErrors: ShopifyUserError[] }
+  }>(CART_LINES_ADD, {
     cartId: input.cartId,
     lines: [{ merchandiseId: input.variantId, quantity: input.quantity }],
   })
@@ -109,24 +140,28 @@ async function searchProducts(input: {
   requireInStock?: boolean
 }) {
   const query = buildShopifyQuery(input)
-  const data = await shopifyFetch<any>(SEARCH_PRODUCTS, { query, first: input.first ?? 6 })
-  let products = data.products.nodes as any[]
+  const data = await shopifyFetch<{ products: { nodes: ShopifyProduct[] } }>(SEARCH_PRODUCTS, {
+    query,
+    first: input.first ?? 6,
+  })
+  let products = data.products.nodes
 
-  if (typeof input.priceMax === 'number') {
-    products = products.filter((p) => Number(p.priceRange.minVariantPrice.amount) <= input.priceMax)
+  const priceMax = input.priceMax
+  if (typeof priceMax === 'number') {
+    products = products.filter((p) => Number(p.priceRange.minVariantPrice.amount) <= priceMax)
   }
 
   if (input.requireInStock) {
-    products = products.filter((p) => p.variants.nodes.some((v: any) => v.availableForSale))
+    products = products.filter((p) => p.variants.nodes.some((v) => v.availableForSale))
   }
 
-  return products.map((p) => ({
+  return products.map((p): SearchProduct => ({
     title: p.title,
     handle: p.handle,
     image: p.featuredImage?.url,
     price: p.priceRange.minVariantPrice,
     options: p.options,
-    variants: p.variants.nodes.map((v: any) => ({
+    variants: p.variants.nodes.map((v) => ({
       id: v.id,
       availableForSale: v.availableForSale,
       selectedOptions: v.selectedOptions,
@@ -135,14 +170,14 @@ async function searchProducts(input: {
   }))
 }
 
-function pickDefaultVariant(product: any) {
+function pickDefaultVariant(product: SearchProduct) {
   // Prefer in-stock; otherwise first
-  const v = product.variants?.find((x: any) => x.availableForSale) ?? product.variants?.[0]
+  const v = product.variants?.find((x) => x.availableForSale) ?? product.variants?.[0]
   if (!v) return null
 
   // Build a compact label like "Size M / Color Black"
   const label = (v.selectedOptions || [])
-    .map((o: any) => `${o.name} ${o.value}`)
+    .map((o) => `${o.name} ${o.value}`)
     .join(' / ')
 
   return {
@@ -154,7 +189,7 @@ function pickDefaultVariant(product: any) {
   }
 }
 
-function toCards(products: any[]): Card[] {
+function toCards(products: SearchProduct[]): Card[] {
   return (products || []).slice(0, 8).map((p) => {
     const picked = pickDefaultVariant(p)
 
@@ -173,6 +208,25 @@ function toCards(products: any[]): Card[] {
   })
 }
 
+function isSearchProductsArgs(
+  args: Record<string, unknown>
+): args is {
+  text: string
+  first?: number
+  tags?: string[]
+  productType?: string
+  priceMax?: number
+  requireInStock?: boolean
+} {
+  return typeof args.text === 'string'
+}
+
+function isAddToCartArgs(
+  args: Record<string, unknown>
+): args is { variantId: string; quantity?: number } {
+  return typeof args.variantId === 'string'
+}
+
 /** ---------- Main handler ---------- */
 export async function POST(req: Request) {
   const origin = req.headers.get('origin')
@@ -180,7 +234,7 @@ export async function POST(req: Request) {
 
   try {
     const body = (await req.json()) as ChatRequest
-    assertApiKeyRequired((body as any).apiKey)
+    assertApiKeyRequired(body.apiKey)
 
     // ---- Direct action: Add to cart (from card button) ----
     if ((body as AddToCartAction).action === 'add_to_cart') {
@@ -256,7 +310,7 @@ Context URL: ${b.url || 'unknown'}
       },
     ]
 
-    let messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [
+    const messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [
       { role: 'system', content: system },
       ...(b.messages ?? []).map((m) => ({ role: m.role, content: m.content })),
     ]
@@ -280,10 +334,28 @@ Context URL: ${b.url || 'unknown'}
         messages.push(msg)
 
         for (const tc of msg.tool_calls) {
+          if (tc.type !== 'function') {
+            messages.push({
+              role: 'tool',
+              tool_call_id: tc.id,
+              content: JSON.stringify({ error: 'Unsupported tool call type.' }),
+            })
+            continue
+          }
+
           const name = tc.function.name
-          const args = JSON.parse(tc.function.arguments || '{}')
+          const args = JSON.parse(tc.function.arguments || '{}') as Record<string, unknown>
 
           if (name === 'search_products') {
+            if (!isSearchProductsArgs(args)) {
+              messages.push({
+                role: 'tool',
+                tool_call_id: tc.id,
+                content: JSON.stringify({ error: 'Invalid search_products args.' }),
+              })
+              continue
+            }
+
             const result = await searchProducts(args)
             lastCards = toCards(result)
 
@@ -295,6 +367,15 @@ Context URL: ${b.url || 'unknown'}
               content: JSON.stringify(result),
             })
           } else if (name === 'add_to_cart') {
+            if (!isAddToCartArgs(args)) {
+              messages.push({
+                role: 'tool',
+                tool_call_id: tc.id,
+                content: JSON.stringify({ error: 'Invalid add_to_cart args.' }),
+              })
+              continue
+            }
+
             // Never trust model for cartId; we enforce our server cartId
             const qty = Math.max(1, Math.min(10, Number(args.quantity ?? 1)))
             const result = await addToCart({
@@ -336,15 +417,16 @@ Context URL: ${b.url || 'unknown'}
       JSON.stringify({ cartId, message: 'I got stuck—try again?', cards: [] }),
       { status: 200, headers }
     )
-  } catch (err: any) {
-    console.error('CHAT API ERROR:', err?.message, err?.stack)
-    const msg = err?.message || 'Unknown error'
+  } catch (err: unknown) {
+    const error = err instanceof Error ? err : new Error('Unknown error')
+    console.error('CHAT API ERROR:', error.message, error.stack)
+    const msg = error.message
     const status = msg === 'Unauthorized' ? 401 : 500
 
     return new Response(
       JSON.stringify({
         error: msg,
-        stack: process.env.NODE_ENV === 'development' ? err?.stack : undefined,
+        stack: process.env.NODE_ENV === 'development' ? error.stack : undefined,
       }),
       { status, headers }
     )
